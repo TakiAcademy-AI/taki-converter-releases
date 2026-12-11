@@ -41,6 +41,12 @@ rm -rf packaging/build packaging/dist
 (cd packaging && "$PY" -m PyInstaller --noconfirm --log-level WARN taki-converter.spec)
 APP="packaging/dist/TAKI Converter.app"
 [ -d "$APP" ] || { echo "Không thấy $APP"; exit 1; }
+if [ "$ARCH" = x86_64 ]; then
+  # OpenSSL trên máy build Intel kèm provider "legacy" (MD4, RC4, DES…) dựng cho macOS 15. App không nạp provider này
+  # (ssl của Python chỉ dùng provider mặc định), nên bỏ đi rồi ký lại ad-hoc để app chạy được từ macOS $MIN.
+  find "$APP" -path '*ossl-modules/legacy.dylib' \( -type f -o -type l \) -print -delete
+  codesign --force --deep --sign - "$APP"
+fi
 
 echo "==> Chạy thử bản đóng gói"
 PYTHON="$PY" bash "$HERE/../smoke.sh" "$APP/Contents/MacOS/taki-converter" window
