@@ -1,0 +1,17 @@
+#!/bin/sh
+# Điểm vào AppImage của TAKI Converter.
+#   Không tham số → mở ứng dụng. Tham số là lệnh CLI (--version, gui, convert, routes, doctor...) → chạy CLI.
+#   Khác TAKI ZIP: CLI không nhận đường dẫn tệp để mở trong giao diện. Tệp hoặc thư mục được thả vào AppImage thì chỉ
+#   mở ứng dụng (thêm tệp trong cửa sổ), thay vì để CLI báo lỗi tham số.
+HERE="$(dirname "$(readlink -f "$0")")"
+BIN="$HERE/usr/lib/taki-converter/taki-converter"
+# Ubuntu 24.04+ chặn user namespace của ứng dụng không có hồ sơ AppArmor (AppImage không cài được hồ sơ): khi đó tiến
+# trình Chromium của QtWebEngine không mở được. Cửa sổ chỉ tải trang 127.0.0.1 của chính ứng dụng, nên tắt sandbox Chromium.
+if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = "1" ]; then
+  export QTWEBENGINE_DISABLE_SANDBOX=1
+fi
+case "$1" in
+  ""|-*|gui|convert|routes|doctor|presets|jobs|ocr-pack) exec "$BIN" "$@" ;;
+  *) if [ -e "$1" ]; then exec "$BIN"; fi
+     exec "$BIN" "$@" ;;
+esac

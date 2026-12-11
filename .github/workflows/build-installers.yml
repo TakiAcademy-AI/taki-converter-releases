@@ -1,0 +1,222 @@
+name: Dựng bản cài
+# Dựng bản cài TAKI Converter từ mã nguồn công khai TakiAcademy-AI/taki-converter (AGPL-3.0) rồi đính vào bản phát hành
+# của repo này. Repo nguồn công khai nên không cần token.
+# Chạy tay: Actions → "Dựng bản cài" → Run workflow. Mỗi bản đều chạy thử trước khi đính kèm.
+# Script chạy thử dùng chung: packaging/smoke.sh. Bản macOS dựng bằng packaging/macos/build.sh.
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "Tag, nhánh hoặc commit của mã nguồn (repo nguồn chưa có tag: dùng main hoặc mã commit)"
+        required: true
+        default: main
+      release_tag:
+        description: "Bản phát hành ở repo này để đính bản cài vào (chưa có thì tạo mới)"
+        required: true
+        default: v1.0.0
+      targets:
+        description: "Nền tảng cần dựng, cách nhau dấu cách: windows linux macos-intel macos-arm64"
+        required: true
+        default: "windows linux macos-intel macos-arm64"
+      publish:
+        description: "Đính vào bản phát hành sau khi chạy thử đạt"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-installers
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    if: contains(inputs.targets, 'windows')
+    runs-on: windows-latest
+    defaults:
+      run: { working-directory: src, shell: bash }
+    env: { PYTHON: python }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lấy mã nguồn
+        uses: actions/checkout@v4
+        with:
+          repository: TakiAcademy-AI/taki-converter
+          ref: ${{ inputs.source_ref }}
+          path: src
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: python -m pip install -q --upgrade pip && python -m pip install -q ".[desktop,dev]"
+      - name: Kiểm thử (test cần LibreOffice/Tesseract/Ghostscript tự bỏ qua khi máy build không có)
+        run: python -m pytest -q --tb=line --disable-warnings -p no:cacheprovider
+      - name: Đóng gói (PyInstaller)
+        working-directory: src/packaging
+        run: pyinstaller --noconfirm --log-level WARN taki-converter.spec
+      - name: Chạy thử bản đóng gói
+        run: |
+          D=packaging/dist/taki-converter
+          test -f "$D/TAKI Converter.exe"
+          GUI_EXE="$D/TAKI Converter.exe" bash ../packaging/smoke.sh "$D/taki-converter.exe" window
+      - name: Bộ cài Setup.exe (Inno Setup) và bản ZIP chạy ngay
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path taki_converter\__init__.py -Pattern '^__version__ = "(.+)"').Matches[0].Groups[1].Value
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\iscc.exe")) { choco install innosetup -y --no-progress }
+            $env:Path += ";${env:ProgramFiles(x86)}\Inno Setup 6"
+          }
+          iscc /Q "/DAppVersion=$ver" "/DSourceDir=..\dist\taki-converter" "/DOutDir=..\out" packaging\windows\taki-converter.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Compress-Archive -Path "packaging\dist\taki-converter\*" -DestinationPath "packaging\out\TAKI-Converter-$ver-Windows-x64-portable.zip"
+          Get-ChildItem packaging\out | Format-Table Name, Length
+      - name: Cài thử Setup.exe ở chế độ im lặng
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem packaging\out\*-Setup.exe | Select-Object -First 1
+          $dir = Join-Path $env:RUNNER_TEMP "taki-install"
+          Start-Process -Wait -FilePath $setup.FullName -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$dir"
+          foreach ($f in "TAKI Converter.exe", "taki-converter.exe", "tools\install_engines.ps1") {
+            if (-not (Test-Path (Join-Path $dir $f))) { throw "Thiếu $f sau khi cài" }
+          }
+      - name: Chạy thử bản đã cài
+        run: bash ../packaging/smoke.sh "$(cygpath -m "$RUNNER_TEMP")/taki-install/taki-converter.exe"
+      - name: Gỡ cài đặt im lặng
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "taki-install"
+          Start-Process -Wait -FilePath (Join-Path $dir "unins000.exe") -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART"
+          # Trình gỡ của Inno chạy tiếp một bản sao trong thư mục tạm: chờ tệp biến mất
+          for ($i = 0; $i -lt 30 -and (Test-Path (Join-Path $dir "taki-converter.exe")); $i++) { Start-Sleep 1 }
+          if (Test-Path (Join-Path $dir "taki-converter.exe")) { throw "Gỡ cài đặt chưa xoá ứng dụng" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          retention-days: 3
+          path: |
+            src/packaging/out/*-Windows-x64-Setup.exe
+            src/packaging/out/*-Windows-x64-portable.zip
+
+  linux:
+    if: contains(inputs.targets, 'linux')
+    runs-on: ubuntu-22.04   # glibc 2.35: chạy được trên Ubuntu 22.04+ và các bản tương đương
+    env:
+      PYTHON: python
+      QT_QPA_PLATFORM: offscreen
+      QTWEBENGINE_CHROMIUM_FLAGS: "--no-sandbox --disable-gpu"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lấy mã nguồn
+        uses: actions/checkout@v4
+        with:
+          repository: TakiAcademy-AI/taki-converter
+          ref: ${{ inputs.source_ref }}
+          path: src
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Thư viện hệ cho cửa sổ ứng dụng (QtWebEngine)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libegl1 libgl1 libxkbcommon0 libxkbcommon-x11-0 libnss3 libxcomposite1 libxdamage1 libxrandr2 libxtst6 libxkbfile1 libfontconfig1 libdbus-1-3 libasound2 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-render-util0 desktop-file-utils >/dev/null
+      - name: Cài phụ thuộc, kiểm thử, đóng gói (PyInstaller)
+        working-directory: src
+        run: |
+          python -m pip install -q --upgrade pip
+          # pywebview trên Linux cần Qt mới mở được cửa sổ riêng (không có thì app mở trong trình duyệt và chạy ngầm mãi).
+          # Dùng PySide6 (LGPL), không dùng PyQt6 (GPL).
+          python -m pip install -q ".[desktop,dev]" "pywebview[pyside6]" "PySide6>=6.6,<7"
+          python -m pytest -q --tb=line --disable-warnings -p no:cacheprovider
+          cd packaging && pyinstaller --noconfirm --log-level WARN taki-converter.spec
+      - name: Chạy thử bản đóng gói
+        run: bash packaging/smoke.sh src/packaging/dist/taki-converter/taki-converter window
+      - name: Đóng gói .deb và AppImage
+        run: |
+          VER=$(grep -m1 '^__version__' src/taki_converter/__init__.py | cut -d'"' -f2)
+          python -c "from PIL import Image; Image.open('src/packaging/icons/taki.png').convert('RGBA').resize((256, 256), Image.LANCZOS).save('icon-256.png')"
+          bash packaging/linux/package.sh src/packaging/dist/taki-converter "$VER" icon-256.png out
+          ls -la out
+      - name: Cài thử .deb rồi chạy
+        run: |
+          sudo apt-get install -y -qq ./out/taki-converter_*_amd64.deb >/dev/null
+          desktop-file-validate /usr/share/applications/taki-converter.desktop
+          bash packaging/smoke.sh /usr/bin/taki-converter
+          sudo apt-get remove -y -qq taki-converter >/dev/null
+          test ! -e /opt/taki-converter/taki-converter
+      - name: Chạy thử AppImage
+        env: { APPIMAGE_EXTRACT_AND_RUN: "1", NO_CLEANUP: "1" }
+        run: |
+          IMG=$(ls out/*.AppImage)
+          chmod +x "$IMG"
+          bash packaging/smoke.sh "$IMG"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          retention-days: 3
+          path: |
+            out/*.deb
+            out/*.AppImage
+
+  macos-intel:
+    if: contains(inputs.targets, 'macos-intel')
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lấy mã nguồn
+        uses: actions/checkout@v4
+        with:
+          repository: TakiAcademy-AI/taki-converter
+          ref: ${{ inputs.source_ref }}
+          path: src
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: bash ../packaging/macos/build.sh ../out
+        working-directory: src
+      - uses: actions/upload-artifact@v4
+        with: { name: macos-intel, retention-days: 3, path: out/*.dmg }
+
+  macos-arm64:
+    if: contains(inputs.targets, 'macos-arm64')
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lấy mã nguồn
+        uses: actions/checkout@v4
+        with:
+          repository: TakiAcademy-AI/taki-converter
+          ref: ${{ inputs.source_ref }}
+          path: src
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: bash ../packaging/macos/build.sh ../out
+        working-directory: src
+      - uses: actions/upload-artifact@v4
+        with: { name: macos-arm64, retention-days: 3, path: out/*.dmg }
+
+  publish:
+    needs: [windows, linux, macos-intel, macos-arm64]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && inputs.publish }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.release_tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: out, merge-multiple: true }
+      - name: Đính vào bản phát hành, cập nhật SHA256SUMS.txt
+        run: |
+          cd out && ls -la
+          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "TAKI Converter ${TAG#v}" --notes "Bản cài TAKI Converter ${TAG#v}."
+          fi
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS.txt -O ../old-sums.txt 2>/dev/null || : > ../old-sums.txt
+          sha256sum * > ../new-sums.txt
+          # Giữ dòng cũ của tệp không dựng lại lần này, thay dòng của tệp vừa dựng
+          awk 'NR==FNR { fresh[$2]=1; print; next } !($2 in fresh)' ../new-sums.txt ../old-sums.txt | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber ./*
