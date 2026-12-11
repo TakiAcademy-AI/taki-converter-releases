@@ -44,7 +44,16 @@ APP="packaging/dist/TAKI Converter.app"
 if [ "$ARCH" = x86_64 ]; then
   # OpenSSL trên máy build Intel kèm provider "legacy" (MD4, RC4, DES…) dựng cho macOS 15. App không nạp provider này
   # (ssl của Python chỉ dùng provider mặc định), nên bỏ đi rồi ký lại ad-hoc để app chạy được từ macOS $MIN.
-  find "$APP" -path '*ossl-modules/legacy.dylib' \( -type f -o -type l \) -print -delete
+  # Có bản legacy.dylib dựng cho macOS cũ (vd của Python python.org) thì thay vào; không có thì bỏ.
+  minos() { otool -l "$1" 2>/dev/null | awk '/LC_BUILD_VERSION/{b=1} b&&$1=="minos"{print $2; exit} /LC_VERSION_MIN_MACOSX/{m=1} m&&$1=="version"{print $2; exit}'; }
+  GOOD=""
+  while IFS= read -r c; do
+    v=$(minos "$c"); [ -n "$v" ] && [ "$(printf '%s\n%s\n' "$MIN" "$v" | sort -V | tail -1)" = "$MIN" ] && { GOOD="$c"; break; }
+  done < <(find "$("$PY" -c 'import sys; print(sys.base_prefix)')" -path '*ossl-modules/legacy.dylib' 2>/dev/null)
+  while IFS= read -r -d '' f; do
+    if [ -n "$GOOD" ]; then echo "Thay $f bằng $GOOD (macOS $(minos "$GOOD"))"; rm -f "$f"; cp "$GOOD" "$f"
+    else echo "Bỏ $f"; rm -f "$f"; fi
+  done < <(find "$APP" -path '*ossl-modules/legacy.dylib' \( -type f -o -type l \) -print0)
   codesign --force --deep --sign - "$APP"
 fi
 
@@ -77,5 +86,5 @@ BIN="$MNT/TAKI Converter.app/Contents/MacOS/taki-converter"
 "$BIN" --version
 lipo -archs "$BIN" | grep -qw "$ARCH" || { echo "::error::Sai kiến trúc: $(lipo -archs "$BIN")"; exit 1; }
 TAKI_CONVERTER_HOME=$(mktemp -d) "$BIN" routes > /dev/null
-hdiutil detach -quiet "$MNT"
+hdiutil detach -quiet "$MNT" || { sleep 5; hdiutil detach -quiet -force "$MNT"; }   # app vừa chạy có thể chưa nhả ổ
 ls -la "$OUT"
